@@ -914,6 +914,7 @@ async def setup_commands():
         BotCommand(command="watchmenids", description="See every account you currently have Watchman protection on"),
         BotCommand(command="sleep", description="Pause Watchman on ALL your accounts for a while, e.g. /sleep 1h, /sleep 30m"),
         BotCommand(command="backup", description="Re-send every session you've ever submitted (string, .session, or from a .zip) that's still valid"),
+        BotCommand(command="recoverid", description="Recover Watchman sessions left behind by an old (now-deleted) owner account"),
     ])
 
 
@@ -1459,6 +1460,132 @@ async def cmd_watchmenids(message: types.Message):
         return
     for entry_id, entry in all_watchmen.items():
         await message.answer(f"👁️ `{entry['phone']}`", parse_mode="Markdown", reply_markup=watchman_remove_kb(entry_id))
+
+
+# ---------------------------------------------------------------------------
+# Recover Watchman sessions left behind by an old (now-deleted) owner account.
+#
+# storage.get_all_watchmen(owner_id) just queries Mongo by the owner_id field
+# — it works perfectly for an owner_id that no longer corresponds to any live
+# Telegram account, because the Watchman documents themselves were never
+# touched (only the account that created them was deleted). The one real
+# catch: restore_watchmen() at startup re-attaches a live Watchman loop to
+# EVERY entry in the collection regardless of whose owner_id it carries, so
+# these recovered accounts are almost certainly still being actively
+# protected — meaning the instant a real login attempt happens, the normal
+# Watchman handler will auto-invalidate that very code / terminate that very
+# session, the same as it would for anyone else. So recovery needs its own
+# "open the login window first" step before reading the code, same idea as
+# watchman_remove_kb's button but WITHOUT the owner_id match (the whole
+# point here is that the stored owner_id no longer matches anyone) — gated
+# only by is_owner() on the person using the bot right now.
+# ---------------------------------------------------------------------------
+
+def recovery_kb(entry_id: str) -> InlineKeyboardMarkup:
+    minutes = WATCHMAN_LOGIN_WINDOW_SECONDS // 60
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"🔓 Open Login Window ({minutes} min)", callback_data=f"recwin_{entry_id}")],
+        [InlineKeyboardButton(text="📥 Get OTP", callback_data=f"recotp_{entry_id}")],
+    ])
+
+
+@dp.message(Command("recoverid"))
+async def cmd_recoverid(message: types.Message):
+    if not is_owner(message.from_user.id):
+        return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        await message.answer(
+            "Usage: `/recoverid <old_owner_telegram_id>`\n\n"
+            "Purani (ab-deleted) owner ID bhejo jiske naam Watchman sessions Mongo me pade hain — "
+            "unki list yaha mil jayegi, har ek ke saath Login Window + Get OTP button.",
+            parse_mode="Markdown",
+        )
+        return
+
+    old_owner_id = int(parts[1].strip())
+    all_watchmen = storage.get_all_watchmen(old_owner_id)
+    if not all_watchmen:
+        await message.answer(f"ℹ️ `{old_owner_id}` ke naam se koi Watchman session nahi mila.", parse_mode="Markdown")
+        return
+
+    await message.answer(
+        f"🔎 {len(all_watchmen)} session(s) mile `{old_owner_id}` ke naam se.\n\n"
+        f"Har account ke liye order yahi rakhna: 1) *Login Window* dabao, 2) *tabhi* apne phone/app me "
+        f"us number se login try karo, 3) code aane ke baad *Get OTP* dabao. Window khole bina try kiya "
+        f"to Watchman khud hi naye code ko turant invalidate kar dega.",
+        parse_mode="Markdown",
+    )
+    for entry_id, entry in all_watchmen.items():
+        await message.answer(f"👁️ `{entry['phone']}`", parse_mode="Markdown", reply_markup=recovery_kb(entry_id))
+
+
+@dp.callback_query(F.data.startswith("recwin_"))
+async def recovery_open_login_window_handler(callback: types.CallbackQuery):
+    if not is_owner(callback.from_user.id):
+        return
+    entry_id = callback.data.split("_", 1)[1]
+    entry = storage.get_watchman(entry_id)
+    if not entry:
+        await callback.answer("❌ Not found — maybe already removed.", show_alert=True)
+        return
+
+    state = WATCHMEN_CLIENTS.get(entry_id)
+    if not state:
+        await callback.answer(
+            "ℹ️ Watchman abhi is account pe live nahi chal raha — auto-invalidate ka khatra nahi hai, "
+            "seedha Get OTP try kar sakte ho.",
+            show_alert=True,
+        )
+        return
+
+    state["login_window_until"] = time.monotonic() + WATCHMAN_LOGIN_WINDOW_SECONDS
+    minutes = WATCHMAN_LOGIN_WINDOW_SECONDS // 60
+    await callback.answer(f"🔓 Login window open for {minutes} min")
+    await callback.message.reply(
+        f"🔓 Login window open for `{entry['phone']}` ({minutes} minute(s)).\n\n"
+        f"Ab apne phone/app me is number se login try karo — is window ke andar code "
+        f"auto-invalidate nahi hoga aur koi naya session auto-terminate nahi hoga. "
+        f"Code aane ke baad *Get OTP* dabao.",
+        parse_mode="Markdown",
+    )
+
+
+@dp.callback_query(F.data.startswith("recotp_"))
+async def recovery_check_otp_handler(callback: types.CallbackQuery):
+    if not is_owner(callback.from_user.id):
+        return
+    entry_id = callback.data.split("_", 1)[1]
+    entry = storage.get_watchman(entry_id)
+    if not entry:
+        await callback.answer("❌ Not found — maybe already removed.", show_alert=True)
+        return
+
+    await callback.answer("🔍 Checking...")
+    client = TelegramClient(StringSession(entry["session"]), API_ID, API_HASH)
+    try:
+        await client.connect()
+        messages = await client.get_messages(TELEGRAM_SERVICE_ID, limit=5)
+        otp = None
+        for m in messages:
+            if m.text:
+                match = OTP_CODE_RE.search(m.text)
+                if match:
+                    otp = match.group(1)
+                    break
+        if otp:
+            await callback.message.reply(f"🔑 OTP: `{otp}`\n\n`{entry['phone']}`", parse_mode="Markdown")
+        else:
+            await callback.message.reply(
+                "❌ No recent OTP found. Pehle *Login Window* dabao, phone/app me login try karo, "
+                "phir yehi button dabao.",
+                parse_mode="Markdown",
+            )
+    except Exception as e:
+        # Reporting only — same as check_otp_handler, the session itself is left untouched.
+        await callback.message.reply(f"❌ Could not fetch OTP.\n\nReason: {e}")
+    finally:
+        await client.disconnect()
 
 
 async def restore_watchmen() -> None:
